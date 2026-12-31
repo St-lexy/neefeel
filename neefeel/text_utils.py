@@ -147,3 +147,21 @@ explicit sign-off, add one final line reading exactly:
 STATUS: blocked_on_hitl
 - Do not write the STATUS line anywhere else, and do not mention it in prose.
 """
+
+
+def one_line_summary(output: str, limit: int = 160) -> str:
+    """First meaningful PROSE line of a deliverable (headings only if there is no prose), without
+    markdown noise or the Risks/Status footer."""
+    heading = None
+    for line in strip_think(output).splitlines():
+        is_heading = line.lstrip().startswith("#")
+        clean = re.sub(r"[#*_`>|]+", "", line).strip(" -\t")
+        if not clean or re.match(r"(?i)^(risks?|status)\s*:", clean) or re.fullmatch(r"[-=\s]+", clean):
+            continue
+        if is_heading:
+            heading = heading or clean
+            continue
+        return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
+    if heading:
+        return heading if len(heading) <= limit else heading[: limit - 1].rstrip() + "…"
+    return "(no content)"

@@ -107,6 +107,20 @@ class TaskGraph:
         return [t for t in self._nodes.values() if t.status == TaskStatus.BLOCKED_ON_HITL]
 
     # -- Mutation -----------------------------------------------------------------
+    def add_tasks(self, tasks: List[StructuredTask]) -> None:
+        """Extends a live graph with new tasks (which may depend on existing ones). All-or-nothing."""
+        for t in tasks:
+            if t.task_id in self._nodes:
+                raise ValueError(f"Duplicate task_id '{t.task_id}'")
+        before = self._nodes
+        self._nodes = {**before, **{t.task_id: t for t in tasks}}
+        try:
+            self._validate_no_cycles()
+        except Exception:
+            self._nodes = before
+            raise
+        self.refresh_dependency_states()
+
     def set_status(self, task_id: str, status: TaskStatus) -> None:
         self._nodes[task_id].status = status
 

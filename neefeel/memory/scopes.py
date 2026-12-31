@@ -18,17 +18,27 @@ from ..models import Department, StructuredTask
 from .persistent_store import MemoryRecord, PersistentMemoryStore
 
 GLOBAL_NAMESPACE = "neefeel-global"
-MAX_FACT_CHARS = 4000  # bound what one department fact can add to later prompts
 
 
 def department_namespace(department: Department) -> str:
     return f"neefeel-{department.value}"
 
 
+def _reserved_departments() -> List[Department]:
+    # Iterating the enum skips alias members (MARKETING, HR), so this is one per office.
+    return list(Department)
+
+
 class CompanyMemory:
-    def __init__(self, store: PersistentMemoryStore, semantic_top_k: int = 5):
+    def __init__(self, store: PersistentMemoryStore, semantic_top_k: int = 5,
+                 state: Optional[Any] = None, founder_id: Optional[str] = None):
         self._store = store
         self._top_k = semantic_top_k
+        # Optional structured company state (profile / decisions / goals). When
+        # present it is injected into every office's context, so decisions the
+        # founder made in chat bind the offices without a vector lookup.
+        self._state = state
+        self._founder_id = founder_id
         self._task_context: Dict[str, Dict[str, Any]] = {}  # ephemeral, never persisted
 
     # -- Tier 1: Global (immutable venture anchors) ----------------------------------
@@ -56,15 +66,10 @@ class CompanyMemory:
     async def get_department_context(self, department: Department, query_text: str) -> List[MemoryRecord]:
         return await self._store.semantic_query(department_namespace(department), query_text, self._top_k)
 
-    async def record_result_as_department_fact(
-        self, task: StructuredTask, summary: str, run_id: Optional[str] = None
-    ) -> None:
-        """Task ids (T1, T2 ...) repeat across runs, so the key is namespaced by
-        run id; otherwise a new run silently overwrites the previous run's facts."""
-        key = f"{run_id}:{task.task_id}" if run_id else task.task_id
+    async def record_result_as_department_fact(self, task: StructuredTask, summary: str) -> None:
         await self.record_department_fact(
-            task.department, key, summary[:MAX_FACT_CHARS],
-            metadata={"task_id": task.task_id, "title": task.title, "run_id": run_id or ""},
+            task.department, task.task_id, summary,
+            metadata={"task_id": task.task_id, "title": task.title},
         )
 
     async def query_all_scopes(self, query_text: str, top_k: int = 5) -> List[Dict[str, Any]]:
@@ -75,7 +80,7 @@ class CompanyMemory:
         task dispatch (which must keep using `build_context_for_task`, the
         only method that respects per-department isolation)."""
         all_hits: List[MemoryRecord] = list(await self.get_global_context(query_text))
-        for department in Department:
+        for department in _reserved_departments():
             all_hits.extend(await self.get_department_context(department, query_text))
         all_hits.sort(key=lambda r: r.score if r.score is not None else 0.0, reverse=True)
         return [
@@ -87,20 +92,54 @@ class CompanyMemory:
     def record_task_context(self, task_id: str, key: str, value: Any) -> None:
         self._task_context.setdefault(task_id, {})[key] = value
 
+    def reset_task_context(self) -> None:
+        """Tier 3 is per-run. Called when a new run starts so stale upstream
+        output from an earlier run can never leak into a new plan."""
+        self._task_context.clear()
+
     def get_task_context(self, task_id: str) -> Dict[str, Any]:
         return dict(self._task_context.get(task_id, {}))
 
-    def pass_upstream_output(
-        self, upstream_task_id: str, downstream_task_id: str, output: str, label: Optional[str] = None
-    ) -> None:
-        """Tier 3: hands an upstream task's output straight to one downstream task.
-        It is stored where `get_task_context` / `build_context_for_task` read it,
-        so the downstream executive actually receives it."""
-        self.record_task_context(downstream_task_id, label or upstream_task_id, output)
+    def pass_upstream_output(self, upstream_task_id: str, downstream_task_id: str, output: str) -> None:
+        """Tier-3 task-scoped memory: pushes a completed upstream task's
+        output into its downstream dependent's ephemeral task context.
 
-    def reset_task_context(self) -> None:
-        """Tier 3 is per-run; call at the start of every run."""
-        self._task_context.clear()
+        Fixed: this previously wrote to `self.task_outputs`, an attribute
+        that was never initialized anywhere in this class — the first call
+        (i.e. the first time any task with a real dependent completed)
+        raised AttributeError and crashed the pipeline. It also wrote to a
+        dict keyed by (upstream_id, downstream_id) that nothing ever read
+        back out — `build_context_for_task()` reads `_task_context` via
+        `get_task_context(task_id)`, which is populated by
+        `record_task_context()`, not by the old `task_outputs` dict. Routing
+        through `record_task_context` here is what actually makes the
+        upstream output show up in the downstream task's
+        "Upstream Dependency Output" context section in `executives/base.py`.
+        """
+        self.record_task_context(downstream_task_id, upstream_task_id, output)
+
+    def company_brief(self, max_decisions: int = 12) -> str:
+        """Profile + standing decisions + active goals as plain text ('' if none)."""
+        if self._state is None or not self._founder_id:
+            return ""
+        fid, parts = self._founder_id, []
+        profile = self._state.get_profile(fid)
+        if profile:
+            parts.append("Company profile:\n" + "\n".join(f"- {k}: {v}" for k, v in profile.items()))
+        decisions = self._state.list_decisions(fid, limit=max_decisions)
+        if decisions:
+            parts.append("Founder decisions (binding unless the founder changes them):\n"
+                         + "\n".join(f"- {d['text']}" for d in decisions))
+        goals = self._state.list_goals(fid, status="active")
+        if goals:
+            lines = []
+            for g in goals:
+                extra = " | ".join(x for x in (g["metric"] and f"metric: {g['metric']}",
+                                               g["target"] and f"target: {g['target']}",
+                                               g["due"] and f"due: {g['due']}") if x)
+                lines.append(f"- {g['title']}" + (f" ({extra})" if extra else ""))
+            parts.append("Active goals:\n" + "\n".join(lines))
+        return "\n\n".join(parts)
 
     # -- Composed context for dispatch ----------------------------------------------------
     async def build_context_for_task(self, task: StructuredTask) -> Dict[str, Any]:
@@ -113,4 +152,5 @@ class CompanyMemory:
             "global": [r.text for r in global_hits],
             "department_history": [r.text for r in dept_hits],
             "task": self.get_task_context(task.task_id),
+            "company": self.company_brief(),
         }

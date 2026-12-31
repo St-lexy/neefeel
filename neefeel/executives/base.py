@@ -15,6 +15,34 @@ from .. import llm
 from ..models import Department, StructuredTask, TaskResult
 from ..text_utils import OUTPUT_FORMAT_INSTRUCTIONS, infer_status_and_risks
 
+COMMON_RULES = """
+
+Operating rules for every Neefeel office:
+- The "Company Profile, Decisions & Goals" section (when present) is what the founder has
+  already told us. Treat the decisions as binding; do not contradict or re-litigate them. If
+  you believe one is wrong, say so under Risks and still follow it.
+- Never invent company facts (names, numbers, customers, dates). If you need one that is not
+  given, state your assumption explicitly or list it as an open question.
+- You never take irreversible actions: deploy, publish, send to real people, spend or move
+  money, delete, sign or commit the company to anything. You prepare and recommend; the
+  founder approves. Name any such action in Risks and mark STATUS: blocked_on_hitl only when
+  your deliverable itself commits or performs it.
+"""
+
+CONCISE_RULES = """
+Length and style (the founder reads on a busy day):
+- Be concise: aim for roughly 250-450 words (tables and bullets count). Lead with the recommendation or the
+  decision, then only the few points that support it. No preamble, no restating the task, no filler.
+- Prefer short bullets and compact tables to paragraphs. Put detail the founder did not ask for behind one line such as
+  "Longer version available on request."
+"""
+
+
+def detail_rules() -> str:
+    """Concise by default (faster and easier to read). NEEFEEL_DETAIL=full lifts the length guidance."""
+    return "" if os.environ.get("NEEFEEL_DETAIL", "concise").strip().lower() == "full" else CONCISE_RULES
+
+
 MAX_FACT_CHARS_IN_PROMPT = 1500
 MAX_UPSTREAM_CHARS_IN_PROMPT = 12000
 
@@ -40,7 +68,7 @@ class BaseExecutive:
         return await llm.ask(
             self.model_client,
             name=self.agent_name,
-            system_message=self.system_prompt + OUTPUT_FORMAT_INSTRUCTIONS,
+            system_message=self.system_prompt + COMMON_RULES + detail_rules() + OUTPUT_FORMAT_INSTRUCTIONS,
             prompt=prompt,
             source="orchestrator",
         )
@@ -51,12 +79,15 @@ class BaseExecutive:
         return os.path.abspath(os.path.join(self.project_root, str(run_id)))
 
     def _build_context_block(self, task: StructuredTask, context: Dict[str, Any]) -> str:
+        company = context.get("company") or ""
         global_facts = context.get("global") or []
         dept_facts = context.get("department_history") or []
         task_facts = context.get("task") or {}
         session_context = context.get("session_context", "")
 
         sections = []
+        if company:
+            sections.append("=== Company Profile, Decisions & Goals ===\n" + _clip(company, 4000))
         if global_facts:
             sections.append(
                 "=== Company Identity (Global) ===\n"

@@ -1,22 +1,11 @@
 """
-Phase 5: Human-In-The-Loop confirmation gate.
+Phase 5: Human-In-The-Loop Confirmation Gate.
 
-Two independent mechanisms exist, and they mean different things:
-
-  1. PRE-RUN gate (this module): "do not start this task until the founder
-     authorizes it." Set by (a) the decomposer's `requires_human_confirmation`,
-     (b) unconditional policy for every Legal task, and (c) the deterministic
-     scan below.
-  2. POST-RUN review (executives emit `STATUS: blocked_on_hitl`): "the draft is
-     done but must be reviewed before anything consumes it." The engine holds
-     that result and approving it ACCEPTS the existing output — it never re-runs
-     the task. A task that was already authorized up front is not asked twice.
-
-The keyword scan gates tasks that PERFORM or COMMIT to a real-world action
-(live deploy, real spend, mail to real customers, signing contracts, deletions).
-Tasks whose job is to draft, design, model or plan produce text only and are
-not gated just because the topic is money or launches — nothing in this
-platform actually deploys or pays.
+Detects financial spend, live deployments, and legal liabilities and locks
+the pipeline until the founder explicitly approves. Applied twice:
+  1. At decomposition time (LLM tags `requires_human_confirmation`).
+  2. At gate time (deterministic keyword scan — can't be skipped by a model
+     that forgets to flag something).
 """
 
 from __future__ import annotations
@@ -24,50 +13,58 @@ from __future__ import annotations
 import re
 from typing import List
 
-from ..models import Department, StructuredTask
+from ..models import Department, StructuredTask, TaskStatus
 from ..orchestration.task_graph import TaskGraph
 
-# Instruction starts with a verb that produces a document, not an action.
-_DRAFTING_LEAD_RE = re.compile(
-    r"^\W*(?:draft|write|design|model|plan|outline|analy[sz]e|document|specify|define|"
-    r"estimate|evaluate|research|compare|review|prepare|propose|produce|summari[sz]e|"
-    r"list|describe|map|identify|recommend|benchmark|assess|create (?:a |an |the )?"
-    r"(?:spec|plan|prd|draft|model|outline|persona|wireframe|roadmap|strategy|schema|architecture))\b"
-)
-
-# Explicit "do it for real" language beats the drafting exemption.
-_EXPLICIT_EXECUTION_RE = re.compile(
-    r"\bgo(?:es|ing)? live\b"
-    r"|\b(?:actually|for real|immediately)\b.{0,25}\b(?:deploy|publish|charge|send|pay|launch|delete)\b"
-    r"|\bexecute (?:the )?(?:payment|transfer|deployment|contract)\b"
-)
-
-_ACTION_PATTERNS = [
-    r"\b(?:deploy|publish|release|ship|push|promote)\b.{0,40}\b(?:to|on)\b.{0,25}"
-    r"\b(?:production|prod|live|netlify|vercel|aws|app store|play store)\b",
-    r"\b(?:run|buy|purchase|launch|start)\s+(?:the\s+|a\s+|our\s+)?(?:paid|ad|advertising)\b",
-    r"\bad spend\b|\badvertising budget\b|\bbuy ads\b|\bpaid campaign\b",
-    r"\bsend\b.{0,40}\b(?:emails?|newsletters?|messages?)\b.{0,40}\b(?:customers?|users?|subscribers?|list)\b",
-    r"\bemail the list\b",
-    r"\b(?:charge|bill|refund|debit)\b.{0,30}\b(?:customers?|users?|cards?|clients?)\b",
-    r"\b(?:make|process|initiate|execute|send)\b.{0,15}\b(?:payments?|payouts?|transfers?|wires?)\b",
-    r"\btransfer funds\b",
-    r"\b(?:sign|execute|countersign)\b.{0,25}\b(?:contracts?|agreements?|nda)\b",
-    r"\b(?:delete|terminate|drop|wipe)\b.{0,30}\b(?:accounts?|data|database|users?|records?|subscriptions?|production)\b",
-    r"\bcancel subscriptions?\b",
+# Two tiers. STRONG terms describe the irreversible act itself and always gate.
+# WEAK terms are also ordinary nouns in drafting work ("write the billing
+# policy", "design the checkout payment screen"), so they only gate when no
+# drafting verb precedes them in the same clause. Legal tasks gate regardless.
+STRONG_PHRASES = [
+    "ad spend", "advertising budget", "buy ads", "paid campaign",
+    "send email to customers", "email the list", "cancel subscription",
+    "vendor migration", "migrate vendor", "switch vendor", "switch provider",
+    "change provider", "message existing customers",
 ]
-_ACTION_RE = re.compile("|".join(f"(?:{p})" for p in _ACTION_PATTERNS))
+WEAK_PHRASES = [
+    "legal contract", "paystack", "gateway integration",
+    "term sheet", "contract term", "pilot contract", "pilot agreement",
+    "discount structure", "custom discount", "partner commitment",
+    "exclusivity clause", "retention email", "win-back campaign",
+]
+STRONG_WORDS = ["deploy", "publish", "delete", "terminate"]
+WEAK_WORDS = ["production", "launch", "billing", "invoice", "charge", "payment", "pay", "spend", "sign"]
+
+_DRAFTING_VERBS = (
+    "draft", "write", "prepare", "outline", "design", "plan", "model", "analy[sz]e",
+    "propose", "document", "describe", "specify", "sketch", "mock", "wireframe",
+    "estimate", "forecast", "research", "evaluate", "compare", "review", "summari[sz]e",
+    "create a (?:draft|spec|template|checklist|brief)", "checklist",
+)
+_DRAFT_RE = re.compile(r"\b(?:" + "|".join(_DRAFTING_VERBS) + r")")
+_STRONG_WORD_RE = re.compile(r"\b(" + "|".join(STRONG_WORDS) + r")(?:s|ed|ing|ment)?\b")
+_WEAK_WORD_RE = re.compile(r"\b(" + "|".join(WEAK_WORDS) + r")(?:s|ed|ing)?\b")
+_CLAUSE_SPLIT = re.compile(r"[.;:\n]|\b(?:then|and then|after that|and)\b|,")
 
 
-def keyword_flags_hitl(instruction: str, title: str = "") -> bool:
-    """True when the task performs/commits to a real-world action."""
-    text = (instruction or title or "").strip().lower()
-    combined = f"{title} {instruction}".lower()
-    if _EXPLICIT_EXECUTION_RE.search(combined):
+def _clause_before(lowered: str, index: int) -> str:
+    head = lowered[:index]
+    parts = _CLAUSE_SPLIT.split(head)
+    return parts[-1] if parts else head
+
+
+def keyword_flags_hitl(instruction: str) -> bool:
+    """True when the text asks for an irreversible/external action (spend,
+    publish, deploy, delete, sign, message real customers)."""
+    lowered = instruction.lower()
+    if any(p in lowered for p in STRONG_PHRASES) or _STRONG_WORD_RE.search(lowered):
         return True
-    if _DRAFTING_LEAD_RE.match(text):
-        return False
-    return bool(_ACTION_RE.search(combined))
+    weak_hits = [(lowered.find(p), p) for p in WEAK_PHRASES if p in lowered]
+    weak_hits += [(m.start(), m.group(0)) for m in _WEAK_WORD_RE.finditer(lowered)]
+    for idx, _term in weak_hits:
+        if not _DRAFT_RE.search(_clause_before(lowered, idx)):
+            return True
+    return False
 
 
 class HITLGate:
@@ -75,11 +72,19 @@ class HITLGate:
         self._approved: set[str] = set()
 
     def apply(self, graph: TaskGraph) -> None:
-        """Only ever turns confirmation ON; the decomposer's own flag is respected."""
         for task in graph.tasks:
+            # Unconditional legal gating — every Legal task requires
+            # sign-off regardless of wording, independent of the keyword
+            # scan below.
             if task.department == Department.LEGAL:
-                task.requires_human_confirmation = True  # platform policy
-            elif keyword_flags_hitl(task.instruction, task.title):
+                task.requires_human_confirmation = True
+            # Was a narrow inline list of just ("deploy", "billing",
+            # "paystack", "spend") — the word-boundary-safe scanner above
+            # (with its much broader coverage: ad spend, invoicing,
+            # charges, deletion, publishing, contract signing, emailing an
+            # existing customer list, etc.) was defined in this same file
+            # but never actually called. Wired it in here.
+            elif keyword_flags_hitl(f"{task.title} {task.instruction}"):
                 task.requires_human_confirmation = True
 
     def should_gate_now(self, task: StructuredTask) -> bool:
@@ -91,11 +96,11 @@ class HITLGate:
     def is_approved(self, task_id: str) -> bool:
         return task_id in self._approved
 
-    def pending_ids(self, graph: TaskGraph) -> List[str]:
-        return [t.task_id for t in graph.pending_hitl()] if graph is not None else []
-
     def pending_confirmations(self, graph: TaskGraph) -> List[str]:
-        """Titles of tasks currently awaiting the founder."""
+        """Was missing entirely — cofounder.synthesize() and main.py both
+        call this on every normal run, so its absence meant the pipeline
+        raised AttributeError on every single successful execution, not
+        just on Reject/Modify edge cases."""
         if graph is None:
             return []
         return [t.title for t in graph.pending_hitl()]

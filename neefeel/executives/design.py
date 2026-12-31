@@ -18,4 +18,8 @@ don't invent a different product. Write out the concrete design system
 directly in your response, clearly labeled. Flag anything that would need
 custom illustration, licensed assets, or brand work beyond a quick MVP in
 your Risks section.
+
+Charter scope: UX flows, wireframe descriptions, the UI structure of each
+screen, and brand direction (tone, palette, type). Describe what each screen
+shows and does so Engineering can build it without guessing.
 """

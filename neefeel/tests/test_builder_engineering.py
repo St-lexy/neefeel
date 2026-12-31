@@ -44,9 +44,18 @@ def _fake_ask(replies):
     return fake
 
 
+def _by_name(**replies):
+    """Route fake model replies by the `name=` the caller used."""
+    async def fake(model_client, *, name, **kw):
+        r = replies[name]
+        return r(kw) if callable(r) else r
+    return fake
+
+
 def test_engineering_builds_real_prototype_and_honours_status_and_risks(tmp_path, monkeypatch):
     arch = "Architecture.\n\nRisks:\n- contradicts Product's scope: realtime sync\nSTATUS: blocked_on_hitl"
-    monkeypatch.setattr(llm, "ask", _fake_ask([arch, GOOD]))
+    # planning fails -> the builder degrades to ONE page (and says so)
+    monkeypatch.setattr(llm, "ask", _by_name(engineeringexecutive=arch, site_planner="not json", code_builder=GOOD))
     ex = EngineeringExecutive(object(), str(tmp_path))
     task = mk("T3", D.ENGINEERING, title="Prototype the portal", instr="Build the web app prototype", should_build=True)
     res = asyncio.run(ex.handle(task, {"run_id": "r1"}))
@@ -55,6 +64,7 @@ def test_engineering_builds_real_prototype_and_honours_status_and_risks(tmp_path
     idx = res.data["preview"]["index_path"]
     assert "quotes" in open(idx).read() and "/r1/" in idx.replace("\\", "/")  # the REAL build, not a placeholder
     assert any(a.endswith("T3_deliverable.md") for a in res.artifacts) and any(a.endswith("app.js") for a in res.artifacts)
+    assert res.data["preview"]["mode"] == "single_page" and any("single page" in n for n in res.data["build_notes"])
 
 
 def test_build_trigger_is_whole_word_and_respects_flag():
@@ -66,7 +76,7 @@ def test_build_trigger_is_whole_word_and_respects_flag():
 
 
 def test_build_failure_is_reported_not_swallowed(tmp_path, monkeypatch):
-    monkeypatch.setattr(llm, "ask", _fake_ask(["Plan.\nRisks: None", "nope", "still nope"]))
+    monkeypatch.setattr(llm, "ask", _by_name(engineeringexecutive="Plan.\nRisks: None", site_planner="nope", code_builder="still nope"))
     ex = EngineeringExecutive(object(), str(tmp_path))
     res = asyncio.run(ex.handle(mk("T3", D.ENGINEERING, should_build=True), {}))
     assert res.status == "completed" and "preview" not in res.data

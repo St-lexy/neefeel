@@ -12,12 +12,14 @@ from __future__ import annotations
 import html
 import os
 import re
-from typing import Any, Dict
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 from ..builder.code_builder import CodeBuilderEngine
-from ..builder.preview import write_project_and_preview
+from ..builder.preview import sanitize_project_name, write_project_and_preview
 from ..models import StructuredTask, TaskResult
 from .base import BaseExecutive
+from ..redact import redact
 
 # Whole-word only. (The old substring check matched "ui" inside "requirements"
 # and "app" inside "approach", so nearly every task triggered a full build.)
@@ -32,12 +34,13 @@ class EngineeringExecutive(BaseExecutive):
     system_prompt = """You are the AI Chief Technology Officer at Neefeel. You own:
 - system architecture, data model / database schema, API contracts
 - technical feasibility of what Product and Design have specified
-- the plan for a clean, single-page, browser-runnable prototype
+- the plan for a multi-page, browser-runnable website prototype (public pages plus the core product screens)
 
 Rules:
-- Write the architecture, schema and API contract directly in your response. Do NOT paste
-  full source files here — when this task is flagged to build, the prototype is generated
-  separately by the builder from your response.
+- Write the architecture, schema and API contract directly in your response. Include a PAGES &
+  USER JOURNEYS section listing every page the prototype needs (public and in-app) and what each
+  does. Do NOT paste full source files here — when this task is flagged to build, the website is
+  generated separately by the builder from your response.
 - Review the upstream Product/Design output for feasibility. If something is not realistic
   for an MVP, say so plainly and, in your Risks section, write a line starting with the
   exact phrase "contradicts Product's scope:" followed by why and a cheaper alternative —
@@ -54,6 +57,32 @@ Rules:
         # A prototype needs a far larger output budget than a document; the builder may
         # use its own client configured for that.
         self.builder = CodeBuilderEngine(builder_client or model_client)
+        # What the dashboard can show while a website is being built (None when nothing is building).
+        self.build_progress: Optional[Dict[str, Any]] = None
+
+    def _live_hook(self, run_dir: str, safe_id: str):
+        """Writes each page into the final project folder as it is generated and records progress."""
+        def hook(event: str, **data: Any) -> None:
+            prog = self.build_progress
+            if prog is None:
+                return
+            if event == "plan":
+                slug = sanitize_project_name(f"{safe_id}-{data['plan'].project}")
+                prog["project_dir"] = str(Path(run_dir).expanduser().resolve() / slug)
+                prog["total"] = len(data["plan"].pages)
+                prog["stage"] = "building"
+            elif event == "page":
+                prog["done"], prog["total"] = data["done"], data["total"]
+            if not prog.get("project_dir"):
+                return
+            for rel, content in data.get("files", {}).items():
+                path = os.path.join(prog["project_dir"], rel)
+                Path(path).resolve().relative_to(Path(prog["project_dir"]).resolve())  # never write outside the project
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+            prog["version"] += 1
+        return hook
 
     @staticmethod
     def wants_build(task: StructuredTask) -> bool:
@@ -78,9 +107,19 @@ Rules:
             f"{task.title}\n{task.instruction}\n\n"
             f"Technical Architecture (from the CTO):\n{result.output}"
         )
+        upstream = (context or {}).get("task") or {}
+        if upstream:  # Product requirements / Design flows this build must follow
+            spec += "\n\n=== Upstream office outputs (follow these) ===\n" + "\n\n".join(
+                f"[{k}]\n{str(v)[:6000]}" for k, v in upstream.items()
+            )
+        company = (context or {}).get("company")
+        if company:
+            spec += f"\n\n=== Company profile, decisions & goals ===\n{company[:3000]}"
         # a retry replaces the previous failure
         result.risks = [r for r in result.risks if not r.startswith("Prototype build failed")]
         result.data.pop("build_error", None)
+        self.build_progress = {"stage": "planning", "project_dir": None, "done": [], "total": 0, "version": 0}
+        self.builder.hook = self._live_hook(run_dir, safe_id)
         try:
             project = await self.builder.generate(spec)
             project.project_name = f"{safe_id}-{project.project_name}"
@@ -88,15 +127,22 @@ Rules:
             for f in info.files:
                 if f not in result.artifacts:
                     result.artifacts.append(f)
+            pages = sorted(os.path.basename(f) for f in info.files if f.lower().endswith(".html"))
             result.data["preview"] = {
                 "project_dir": info.project_dir,
                 "index_path": info.index_path,
                 "opened": info.opened,
+                "pages": pages,
+                "mode": project.mode,
             }
+            result.data["build_notes"] = list(project.notes)
             return True
         except Exception as exc:
             result.risks.append(f"Prototype build failed: {exc}")
-            result.data["build_error"] = str(exc)
+            result.data["build_error"] = redact(str(exc))
+        finally:
+            self.builder.hook = None
+            self.build_progress = None  # the finished result carries data['preview']
 
         # Last resort: the CTO's own response contained a complete HTML page.
         m = _HTML_BLOCK_RE.search(result.output)

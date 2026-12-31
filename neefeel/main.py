@@ -1,13 +1,17 @@
 """
-Demo entry point for the full Neefeel platform (CLI).
+Command-line entry point.
 
-Usage (from the directory that CONTAINS the `neefeel` package folder):
-    cp neefeel/.env.example neefeel/.env     # then fill in a key
-    python -m neefeel.main
+    export NEEFEEL_API_KEY=...              # gateway key (FIREWORKS_API_KEY also accepted)
+    export NEEFEEL_FOUNDER_ID=ada           # optional; each ID has its own saved memory
+    python -m neefeel.main "Build a client portal for African design agencies"
+
+Re-running with the same founder ID remembers the profile, decisions, goals and any
+approvals still pending from the last run.
 """
 
 import asyncio
 import os
+import sys
 import warnings
 
 from dotenv import load_dotenv
@@ -17,74 +21,58 @@ warnings.filterwarnings("ignore", category=UserWarning, module="pydantic")
 
 from .cofounder import AICofounder
 
-SAMPLE_PROMPT = (
-    "Build a client portal for African design agencies with recurring Paystack retainers "
-    "and a production Netlify deploy."
-)
+DEFAULT_PROMPT = "Build a client portal for African design agencies with recurring Paystack retainers."
 
 
-async def review_pending(cofounder: AICofounder) -> None:
-    """Walks every task awaiting the founder: approve / reject / skip."""
-    graph = cofounder._active_graph
-    while graph is not None and graph.pending_hitl():
-        progressed = False
-        for task in list(graph.pending_hitl()):
-            held = cofounder._active_engine.held_result(task.task_id)
-            print(f"\n🛡️  {task.task_id} · {task.department.value} · {task.title} (risk: {task.risk_level.value})")
-            if held is not None:
-                print("   Draft awaiting your review:\n   " + held.output[:600].replace("\n", "\n   "))
-                if held.risks:
-                    print("   Risks:", "; ".join(held.risks))
-            else:
-                print("   Instruction:", task.instruction)
-            choice = input("   [a]pprove / [r]eject / [s]kip: ").strip().lower()
-            if choice == "a":
-                await cofounder.approve(task.task_id)
-                progressed = True
-            elif choice == "r":
-                await cofounder.reject(task.task_id, "Rejected by founder in CLI")
-                progressed = True
-        if not progressed:  # everything skipped
-            break
-
-
-async def main():
-    model_name = os.environ.get("NEELFEEL_MODEL")  # falls back to the cofounder default
-    cofounder = AICofounder(model=model_name, auto_open_preview=True)
-
+async def main(prompt: str) -> None:
+    cofounder = AICofounder(
+        founder_id=os.environ.get("NEEFEEL_FOUNDER_ID", "default"),
+        data_dir=os.environ.get("NEEFEEL_DATA_DIR", "./neefeel_data"),
+    )
     try:
-        await cofounder.memory.seed_global_identity(
-            company_name="Neefeel Venture Studio",
-            mission="Rapidly prototype, design, and validate software products.",
-            vision="Turn founder ideas into working software prototypes.",
-            brand_assets=["Tone: Modern, direct, clean"],
-        )
+        print(f"Founder: {cofounder.founder_id}")
+        if cofounder.profile() or cofounder.decisions() or cofounder.goals():
+            print("Remembered:", cofounder.profile(), [d["text"] for d in cofounder.decisions()],
+                  [g["title"] for g in cofounder.goals()])
 
-        print(f"🚀 Founder prompt: '{SAMPLE_PROMPT}'\n")
+        brief = await cofounder.morning_brief(cofounder.mark_seen())
+        if not brief.empty:
+            print(f"\nToday: {brief.headline}")
+            for title, rows in (("Needs you", [i.text for i in brief.items]),
+                                ("Done since you were last here", [i.text for i in brief.completed]),
+                                ("Risks", brief.risks), ("Opportunities", brief.opportunities),
+                                ("Recommended next moves", brief.suggestions), ("Office updates", brief.departments)):
+                if rows:
+                    print(f"  {title}:")
+                    for r in rows:
+                        print(f"    - {r}")
 
-        print("⚙️  Decomposing objective into a task DAG...")
-        plan = await cofounder.decompose(SAMPLE_PROMPT)
-        print("=== Decomposition Plan ===")
-        print(plan.model_dump_json(indent=2))
+        plan = cofounder.load_run()
+        if plan is not None and cofounder.open_work():
+            print("\nResuming the previous run; open work:", cofounder.open_work())
+            await cofounder.resume()
+        else:
+            print(f"\nFounder prompt: {prompt}\nDecomposing...")
+            plan = await cofounder.decompose(prompt)
+            print(plan.model_dump_json(indent=2))
+            await cofounder.execute(plan)
 
-        print("\n⚙️  Dispatching tasks to the executive pod...")
-        await cofounder.execute(plan)
+        pending = cofounder._active_graph.pending_hitl()
+        if pending:
+            print("\nAwaiting your approval:")
+            for t in pending:
+                print(f"  {t.task_id} [{t.department.value}] {t.title}")
+            if input("Approve all? (y/n): ").strip().lower() == "y":
+                await cofounder.approve_all([t.task_id for t in pending])
+            else:
+                print("Left pending; run again to resume.")
 
-        await review_pending(cofounder)
-
-        print("\n=== Task Results ===")
-        for r in cofounder.current_results():
-            print(f"{r.task_id} [{r.department.value}] {r.status}: {r.output[:120]!r}")
-
-        print("\n⚙️  Synthesizing final executive briefing...")
-        briefing = await cofounder.synthesize(SAMPLE_PROMPT, plan)
-        print("\n" + "=" * 70)
-        print("📋 EXECUTIVE BRIEFING")
-        print("=" * 70)
+        briefing = await cofounder.synthesize(plan.founder_prompt, plan)
+        print("\n" + "=" * 70 + "\nEXECUTIVE BRIEFING\n" + "=" * 70)
         print(briefing.model_dump_json(indent=2))
     finally:
         await cofounder.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main(" ".join(sys.argv[1:]) or DEFAULT_PROMPT))

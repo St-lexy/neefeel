@@ -1,0 +1,7 @@
+# Server-side error details can contain request data; users see a generic message, the operator sees the terminal.
+[client]
+showErrorDetails = "none"
+toolbarMode = "minimal"
+
+[server]
+enableXsrfProtection = true

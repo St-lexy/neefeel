@@ -13,7 +13,6 @@ per the "vectorized or passed directly" design choice in the spec.
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any, Dict, List, Optional
 
 from .embeddings import EmbeddingFunction
@@ -39,12 +38,6 @@ class PineconeMemoryStore(PersistentMemoryStore):
             ) from exc
 
         self._embed = embed_fn
-        actual_dim = len(embed_fn("dimension probe"))
-        if actual_dim != dimension:
-            raise ValueError(
-                f"Embedding function produces {actual_dim}-dim vectors but the index "
-                f"dimension is {dimension}. Pass dimension={actual_dim} or use a matching embedder."
-            )
         self._pc = Pinecone(api_key=api_key)
 
         existing = {idx["name"] for idx in self._pc.list_indexes()}
@@ -64,19 +57,15 @@ class PineconeMemoryStore(PersistentMemoryStore):
     async def upsert(
         self, namespace: str, key: str, text: str, metadata: Optional[Dict[str, Any]] = None
     ) -> None:
-        vector = await asyncio.to_thread(self._embed, text)
-        # Pinecone metadata is capped (~40KB per vector); keep headroom.
-        meta = {**(metadata or {}), "text": text[:30000], "key": key}
-        await asyncio.to_thread(
-            self._index.upsert,
+        vector = self._embed(text)
+        meta = {**(metadata or {}), "text": text, "key": key}
+        self._index.upsert(
             vectors=[{"id": self._vector_id(namespace, key), "values": vector, "metadata": meta}],
             namespace=namespace,
         )
 
     async def get(self, namespace: str, key: str) -> Optional[MemoryRecord]:
-        result = await asyncio.to_thread(
-            self._index.fetch, ids=[self._vector_id(namespace, key)], namespace=namespace
-        )
+        result = self._index.fetch(ids=[self._vector_id(namespace, key)], namespace=namespace)
         vectors = getattr(result, "vectors", {}) or {}
         match = vectors.get(self._vector_id(namespace, key))
         if match is None:
@@ -87,10 +76,9 @@ class PineconeMemoryStore(PersistentMemoryStore):
     async def semantic_query(
         self, namespace: str, query_text: str, top_k: int = 5
     ) -> List[MemoryRecord]:
-        query_vec = await asyncio.to_thread(self._embed, query_text)
-        response = await asyncio.to_thread(
-            self._index.query,
-            vector=query_vec, top_k=top_k, namespace=namespace, include_metadata=True,
+        query_vec = self._embed(query_text)
+        response = self._index.query(
+            vector=query_vec, top_k=top_k, namespace=namespace, include_metadata=True
         )
         records = []
         for match in getattr(response, "matches", []):

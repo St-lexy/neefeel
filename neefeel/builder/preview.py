@@ -38,9 +38,12 @@ def _sanitize_path_segment(segment: str) -> str:
     return "/".join(cleaned)
 
 
-def _sanitize_project_name(name: str) -> str:
+def sanitize_project_name(name: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip().lower()).strip("-")
     return slug or "neefeel-project"
+
+
+_sanitize_project_name = sanitize_project_name  # old name
 
 
 def write_project_and_preview(
@@ -49,7 +52,7 @@ def write_project_and_preview(
     if not project.files:
         raise ValueError("Generated project has no files")
 
-    project_slug = _sanitize_project_name(project.project_name)
+    project_slug = sanitize_project_name(project.project_name)
     project_dir = (Path(root_dir).expanduser().resolve() / project_slug)
     project_dir.mkdir(parents=True, exist_ok=True)
 
